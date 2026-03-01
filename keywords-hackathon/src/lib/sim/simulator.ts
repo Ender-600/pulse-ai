@@ -120,16 +120,14 @@ export async function runSimulation(
     };
     const recommendation = directorOutput.recommendation || { summary: "" };
 
-    // --- Step 4: Process each persona ---
-    console.log(`[Simulator] Processing ${personaDemographics.length} personas...`);
-    const personas: Persona[] = [];
-    const responses: PersonaResponse[] = [];
-    const decisionTraces: DecisionTrace[] = [];
+    // --- Step 4: Process each persona (IN PARALLEL) ---
+    console.log(`[Simulator] Processing ${personaDemographics.length} personas IN PARALLEL...`);
 
-    for (let i = 0; i < personaDemographics.length; i++) {
-      const { demographics } = personaDemographics[i];
+    // Helper function to process a single persona
+    const processPersona = async (personaData: { demographics: Demographics }, index: number) => {
+      const { demographics } = personaData;
       console.log(
-        `[Simulator] Processing persona ${i + 1}/${personaDemographics.length}: ${demographics.name}`
+        `[Simulator] Processing persona ${index + 1}/${personaDemographics.length}: ${demographics.name}`
       );
 
       try {
@@ -141,15 +139,15 @@ export async function runSimulation(
         const profile = await ensurePersonaProfile(personaId, demographics, db);
         if (!profile) {
           console.error(`[Simulator] Failed to generate profile for ${demographics.name}`);
-          continue;
+          return null;
         }
 
-        // Add to personas list
-        personas.push({
+        // Create persona object
+        const persona: Persona = {
           persona_id: personaId,
           demographics: demographics as Demographics,
           profile: profile as PersonaProfile,
-        });
+        };
 
         // Generate response
         const responseRow = await runPersonaOnVariant(
@@ -168,7 +166,7 @@ export async function runSimulation(
 
         if (!responseRow) {
           console.error(`[Simulator] Failed to generate response for ${demographics.name}`);
-          continue;
+          return null;
         }
 
         // Convert ResponseRow to PersonaResponse
@@ -187,7 +185,6 @@ export async function runSimulation(
           },
           free_text: responseRow.free_text,
         };
-        responses.push(personaResponse);
 
         // Build decision trace
         const trace = await buildDecisionTrace(
@@ -215,16 +212,43 @@ export async function runSimulation(
           db
         );
 
-        if (trace) {
-          decisionTraces.push({
-            response_id: responseRow.response_id,
-            ...trace,
-          });
-        }
+        const decisionTrace = trace ? {
+          response_id: responseRow.response_id,
+          ...trace,
+        } : null;
+
+        console.log(`[Simulator] ✓ Completed persona: ${demographics.name}`);
+
+        return {
+          persona,
+          response: personaResponse,
+          trace: decisionTrace,
+        };
       } catch (err) {
         console.error(`[Simulator] Error processing persona ${demographics.name}:`, err);
+        return null;
       }
-    }
+    };
+
+    // Execute all personas in parallel using Promise.allSettled
+    const personaResults = await Promise.allSettled(
+      personaDemographics.map((personaData, index) => processPersona(personaData, index))
+    );
+
+    // Collect successful results
+    const personas: Persona[] = [];
+    const responses: PersonaResponse[] = [];
+    const decisionTraces: DecisionTrace[] = [];
+
+    personaResults.forEach((result) => {
+      if (result.status === "fulfilled" && result.value) {
+        personas.push(result.value.persona);
+        responses.push(result.value.response);
+        if (result.value.trace) {
+          decisionTraces.push(result.value.trace);
+        }
+      }
+    });
 
     // Get final usage stats for credit calculation
     const usageStats = getUsageStats();
